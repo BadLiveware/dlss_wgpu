@@ -125,6 +125,52 @@ impl DlssSuperResolution {
         command_encoder: &mut CommandEncoder,
         adapter: &Adapter,
     ) -> Result<CommandBuffer, DlssError> {
+        self.render_into(render_parameters, command_encoder, adapter, None)
+            .map(|buffer| buffer.expect("recorded into a command buffer of wgpu's"))
+    }
+
+    /// Like [`Self::render`], but DLSS's evaluation is recorded into a raw
+    /// Vulkan command buffer the caller owns, not into one of wgpu's: one
+    /// of any queue family of the device that runs compute, such as a
+    /// compute-only queue beside wgpu's.
+    ///
+    /// The transitions wgpu must know of are recorded into
+    /// `command_encoder` as by [`Self::render`].
+    ///
+    /// # Safety
+    ///
+    /// `command_buffer` is a command buffer of this device, recording. It
+    /// is submitted after the finished `command_encoder` has run (a
+    /// semaphore, where it goes to another queue), and before anything
+    /// that reads the output or writes the inputs runs; the textures
+    /// outlive its execution. Where its queue is of another family than
+    /// wgpu's, the textures are read and written there without a transfer
+    /// of ownership between the families: what the driver allows for them.
+    pub unsafe fn render_raw(
+        &mut self,
+        render_parameters: DlssSuperResolutionRenderParameters,
+        command_encoder: &mut CommandEncoder,
+        command_buffer: ash::vk::CommandBuffer,
+        adapter: &Adapter,
+    ) -> Result<(), DlssError> {
+        self.render_into(
+            render_parameters,
+            command_encoder,
+            adapter,
+            Some(command_buffer),
+        )
+        .map(|_| ())
+    }
+
+    /// The evaluation recorded into `raw` where given (and nothing
+    /// returned), else into a command buffer of wgpu's, returned.
+    fn render_into(
+        &mut self,
+        render_parameters: DlssSuperResolutionRenderParameters,
+        command_encoder: &mut CommandEncoder,
+        adapter: &Adapter,
+        raw: Option<ash::vk::CommandBuffer>,
+    ) -> Result<Option<CommandBuffer>, DlssError> {
         render_parameters.validate(self.output_subrects)?;
 
         let sdk = self.sdk.lock().unwrap();
@@ -203,6 +249,18 @@ impl DlssSuperResolution {
 
         command_encoder.transition_resources(iter::empty(), render_parameters.barrier_list());
 
+        if let Some(raw) = raw {
+            unsafe {
+                check_ngx_result(NGX_VULKAN_EVALUATE_DLSS_EXT(
+                    raw,
+                    self.feature,
+                    sdk.parameters,
+                    &mut eval_params,
+                ))?;
+            }
+            return Ok(None);
+        }
+
         let mut dlss_command_encoder =
             self.device
                 .create_command_encoder(&CommandEncoderDescriptor {
@@ -218,7 +276,7 @@ impl DlssSuperResolution {
                 ))
             })?;
         }
-        Ok(dlss_command_encoder.finish())
+        Ok(Some(dlss_command_encoder.finish()))
     }
 
     /// Suggested subpixel camera jitter for a given frame.
